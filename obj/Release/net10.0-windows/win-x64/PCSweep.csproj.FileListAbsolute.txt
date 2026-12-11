@@ -1,0 +1,14 @@
+C:\Users\aiden\Documents\Claude\pcsweep\bin\Release\net10.0-windows\win-x64\PCSweep.exe
+C:\Users\aiden\Documents\Claude\pcsweep\bin\Release\net10.0-windows\win-x64\PCSweep.deps.json
+C:\Users\aiden\Documents\Claude\pcsweep\bin\Release\net10.0-windows\win-x64\PCSweep.runtimeconfig.json
+C:\Users\aiden\Documents\Claude\pcsweep\bin\Release\net10.0-windows\win-x64\PCSweep.dll
+C:\Users\aiden\Documents\Claude\pcsweep\obj\Release\net10.0-windows\win-x64\PCSweep.GeneratedMSBuildEditorConfig.editorconfig
+C:\Users\aiden\Documents\Claude\pcsweep\obj\Release\net10.0-windows\win-x64\PCSweep.AssemblyInfoInputs.cache
+C:\Users\aiden\Documents\Claude\pcsweep\obj\Release\net10.0-windows\win-x64\PCSweep.AssemblyInfo.cs
+C:\Users\aiden\Documents\Claude\pcsweep\obj\Release\net10.0-windows\win-x64\PCSweep.csproj.CoreCompileInputs.cache
+C:\Users\aiden\Documents\Claude\pcsweep\obj\Release\net10.0-windows\win-x64\PCSweep.dll
+C:\Users\aiden\Documents\Claude\pcsweep\obj\Release\net10.0-windows\win-x64\refint\PCSweep.dll
+C:\Users\aiden\Documents\Claude\pcsweep\obj\Release\net10.0-windows\win-x64\PCSweep.genruntimeconfig.cache
+C:\Users\aiden\Documents\Claude\pcsweep\obj\Release\net10.0-windows\win-x64\ref\PCSweep.dll
+C:\Users\aiden\Documents\Claude\pcsweep\bin\Release\net10.0-windows\win-x64\PCSweep.pdb
+C:\Users\aiden\Documents\Claude\pcsweep\obj\Release\net10.0-windows\win-x64\PCSweep.pdb
