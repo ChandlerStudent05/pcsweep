@@ -121,7 +121,7 @@ public static class Actions
     public static void Recycle(string path)
     {
         if (Safety.DeleteBlockReason(path) is string why) throw new InvalidOperationException($"Blocked: {why}");
-        if (!File.Exists(path) && !Directory.Exists(path)) throw new FileNotFoundException(path);
+        if (!File.Exists(path) && !Directory.Exists(path)) throw new FileNotFoundException("The file is no longer there (moved, renamed or already deleted).", path);
         // Only local fixed drives have a Recycle Bin; elsewhere Windows would delete permanently.
         var drive = new DriveInfo(Path.GetPathRoot(Path.GetFullPath(path))!);
         if (drive.DriveType != DriveType.Fixed) throw new InvalidOperationException("This drive has no Recycle Bin, so PC Sweep won't delete from it.");
@@ -135,6 +135,20 @@ public static class Actions
         if (op.fAnyOperationsAborted) throw new OperationCanceledException("Cancelled - nothing was deleted");
         if (rc != 0) throw new IOException($"Recycle failed (code 0x{rc:X})");
         if (File.Exists(path) || Directory.Exists(path)) throw new IOException("Item still exists (in use or access denied)");
+    }
+
+    /// Recycles one copy of a duplicated file, but only if the copy being kept is still there and neither file has
+    /// changed since they were compared. Otherwise nothing is touched.
+    public static void RecycleDuplicate(string path, DateTime lastWriteUtc, string keepPath, DateTime keepLastWriteUtc)
+    {
+        if (string.Equals(Path.GetFullPath(path), Path.GetFullPath(keepPath), StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("Left alone: this is the copy being kept.");
+        FileInfo dup = new(path), keep = new(keepPath);
+        if (!dup.Exists) throw new FileNotFoundException("The file is no longer there (moved, renamed or already deleted).", path);
+        if (!keep.Exists) throw new InvalidOperationException("Left alone: the copy that was going to be kept is no longer there.");
+        if (keep.Length != dup.Length || dup.LastWriteTimeUtc != lastWriteUtc || keep.LastWriteTimeUtc != keepLastWriteUtc)
+            throw new InvalidOperationException("Left alone: one of the two files has changed since the scan. Refresh suggestions to compare them again.");
+        Recycle(path);
     }
 
     /// Permanently deletes everything inside a cache/temp folder, skipping files that are in use.

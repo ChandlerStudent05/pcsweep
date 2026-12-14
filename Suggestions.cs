@@ -16,6 +16,15 @@ public sealed class Suggestion
     public string Note = "";
     /// For DeleteContents: only remove files untouched for at least this many days (0 = everything).
     public int MinAgeDays;
+    /// For duplicates: the identical copy that stays. The duplicate is only recycled while that copy is still there and
+    /// neither file has changed since the scan (the two write times below).
+    public string KeepPath = "";
+    public DateTime LastWrite, KeepLastWrite;
+    /// For duplicates: set when many of them sit under one folder, so the list can fold them into one collapsed group.
+    public string BulkFolder = "";
+    /// Everything found in that folder, which can be more than the rows listed.
+    public int BulkCount;
+    public long BulkBytes;
 
     public string ActionText => Action switch
     {
@@ -43,6 +52,7 @@ public sealed class Places
     readonly List<(string path, string name)> _apps = new();
     readonly ConcurrentDictionary<string, bool> _markers = new(StringComparer.OrdinalIgnoreCase);
     readonly ConcurrentDictionary<string, bool> _programs = new(StringComparer.OrdinalIgnoreCase);
+    readonly ConcurrentDictionary<string, bool> _libraries = new(StringComparer.OrdinalIgnoreCase);
 
     /// Folder names that mean "a game library or app store lives here".
     static readonly string[] GameAndStoreParts =
@@ -109,6 +119,17 @@ public sealed class Places
 
     public bool InPersonalFolder(string path) => _personal.Any(p => Under(path, p));
 
+    /// The folder a personal file "belongs to" for grouping: up to two levels below Documents, Downloads etc.
+    /// (e.g. Documents\Claude\gamemaps), or "" for files sitting directly in one of those folders.
+    public string PersonalSubfolder(string filePath)
+    {
+        var root = _personal.Where(p => Under(filePath, p)).OrderByDescending(p => p.Length).FirstOrDefault();
+        if (root == null) return "";
+        var folder = Path.GetDirectoryName(filePath) ?? "";
+        var dirs = folder.Substring(Math.Min(root.Length, folder.Length)).Split('\\', StringSplitOptions.RemoveEmptyEntries);
+        return dirs.Length == 0 ? "" : Path.Combine(new[] { root }.Concat(dirs.Take(2)).ToArray());
+    }
+
     /// Deleting inside a synced cloud folder deletes the cloud copy too.
     public static bool IsCloudSynced(string path) =>
         path.Contains(@"\OneDrive", StringComparison.OrdinalIgnoreCase) || path.Contains(@"\Dropbox\", StringComparison.OrdinalIgnoreCase)
@@ -154,6 +175,19 @@ public sealed class Places
         }
         catch { return false; }
     });
+
+    /// True if the file sits in (or below) a folder that directly holds program libraries (.dll): an app, game or
+    /// portable tool that isn't in Program Files. Identical files inside those are there on purpose.
+    public bool InProgramFolder(string filePath)
+    {
+        string? d = Path.GetDirectoryName(filePath);
+        while (d != null && d.Length > 3 && !Eq(d, Profile) && !_personal.Any(p => Eq(d, p)))
+        {
+            if (_libraries.GetOrAdd(d, x => { try { return Directory.EnumerateFiles(x, "*.dll").Any(); } catch { return false; } })) return true;
+            d = Path.GetDirectoryName(d);
+        }
+        return false;
+    }
 
     /// One-line warning for manual actions, or null if nothing looks special about the path.
     public string? Warning(string path) =>
@@ -244,6 +278,8 @@ public static class SuggestionEngine
         {
             progress("Checking large files");
             AddLargeFiles(scan, places, list, ct);
+            progress("Looking for duplicate files");
+            AddDuplicates(scan, places, list, progress, ct);
             progress("Looking for folders worth compressing");
             foreach (var n in CompressCandidates(scan.Root, places, ct))
                 list.Add(new Suggestion
@@ -294,6 +330,64 @@ public static class SuggestionEngine
                 if (++bigCount >= 40) return;
             }
         }
+    }
+
+    /// Most rows listed in the ordinary duplicates group, and in each folded folder.
+    const int MaxDuplicateSuggestions = 500;
+    /// This many duplicates under one folder get folded into a collapsed group of their own.
+    const int BulkFolderMinimum = 10;
+    /// Program parts: apps keep identical copies of these on purpose (e.g. a Minecraft mod loader's .jar).
+    static readonly HashSet<string> ProgramExt = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".dll",".sys",".ocx",".jar",".class",".pak",".asar",".pyd",".node",".so",".dylib",".apk"
+    };
+
+    /// Extra copies of identical files in your personal folders (Downloads, Desktop, Documents, Pictures, Music, Videos).
+    /// Leaves out code projects, tool folders and program files, where identical files are there on purpose.
+    /// Cloud-synced folders are included (recycling a copy there also removes that copy from the cloud).
+    /// Installers only count inside Downloads.
+    static void AddDuplicates(ScanResult scan, Places places, List<Suggestion> list, Action<string> progress, CancellationToken ct)
+    {
+        string profile = Env("%USERPROFILE%");
+        // Cheapest test first: a file whose size nothing else shares can't have a duplicate, so it is never looked at again.
+        var allowed = scan.DupCandidates.GroupBy(f => f.Length).Where(g => g.Count() > 1).SelectMany(g => g)
+            .Where(f =>
+            {
+                var p = f.Path;
+                var ext = System.IO.Path.GetExtension(p);
+                return !ct.IsCancellationRequested
+                    && places.InPersonalFolder(p) && !ProgramExt.Contains(ext)
+                    && (!InstallerExt.Contains(ext) || p.StartsWith(places.Downloads + "\\", StringComparison.OrdinalIgnoreCase))
+                    && !p.Contains(@"\.", StringComparison.Ordinal)            // .nuget, .cache, .git ...: tool folders
+                    && !InBuildFolder(p)
+                    && Safety.DeleteBlockReason(p) == null && places.AppReason(p) == null
+                    && !places.InProject(p) && !places.InProgramFolder(p);
+            }).ToList();
+
+        var found = new List<Suggestion>();
+        foreach (var group in DuplicateFinder.Find(allowed, progress, ct))
+        {
+            var keep = DuplicateFinder.PickKeeper(group, places.Downloads);
+            foreach (var f in group)
+            {
+                if (f == keep) continue;
+                found.Add(new Suggestion
+                {
+                    Category = "Duplicate files", Title = f.Path.Replace(profile, "~"), Path = f.Path, Size = f.Length, EstSaving = f.Length,
+                    Action = ActionKind.Recycle, KeepPath = keep.Path, LastWrite = f.LastWrite, KeepLastWrite = keep.LastWrite,
+                    Note = $"Identical to {keep.Path.Replace(profile, "~")}, which is kept"
+                });
+            }
+        }
+        // Fold first, then limit: each folded folder and the ordinary list get their own limit (largest first), so a
+        // folder with thousands of copies can't push everything else off the list.
+        foreach (var bulk in found.GroupBy(s => places.PersonalSubfolder(s.Path), StringComparer.OrdinalIgnoreCase).Where(g => g.Key.Length > 0 && g.Count() >= BulkFolderMinimum))
+        {
+            int count = bulk.Count(); long bytes = bulk.Sum(s => s.EstSaving);
+            foreach (var s in bulk) { s.BulkFolder = bulk.Key; s.BulkCount = count; s.BulkBytes = bytes; }
+        }
+        foreach (var part in found.GroupBy(s => s.BulkFolder, StringComparer.OrdinalIgnoreCase))
+            list.AddRange(part.OrderByDescending(s => s.EstSaving).Take(MaxDuplicateSuggestions));
     }
 
     /// Bytes in the scanned subtree whose files were all last written before the cutoff (a cautious estimate).

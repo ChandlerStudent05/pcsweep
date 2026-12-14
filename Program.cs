@@ -35,6 +35,7 @@ static class Program
         {
             var r = new Scanner().Scan(args[1], CancellationToken.None);
             var sugg = SuggestionEngine.Build(r, _ => { }, CancellationToken.None);
+            if (args.Length >= 5) sugg = sugg.Where(s => s.Category == args[4]).ToList();   // e.g. "Duplicate files", to see just that part
             for (int tab = 0; tab < 3; tab++)
             {
                 using var f = new MainForm { StartPosition = FormStartPosition.Manual, Location = new Point(-3000, 0) };
@@ -60,8 +61,9 @@ static class Program
             var sw2 = System.Diagnostics.Stopwatch.StartNew(); var plog = new List<string>();
             var built = SuggestionEngine.Build(r, m => { plog.Add($"  {sw2.Elapsed.TotalSeconds,6:0.0}s {m}"); File.WriteAllLines(args[2] + ".progress", plog); }, CancellationToken.None);
             lines.AddRange(plog);
+            lines.Add($"Duplicate candidates (1 MB+): {r.DupCandidates.Count:N0}");
             foreach (var s in built)
-                lines.Add($"  [{s.Category}] {s.ActionText}: {s.Path}  size={Fmt.Size(s.Size)} save={Fmt.Size(s.EstSaving)}  {s.Note}");
+                lines.Add($"  [{s.Category}{(s.BulkFolder.Length > 0 ? " | folded: " + s.BulkFolder : "")}] {s.ActionText}: {s.Path}  size={Fmt.Size(s.Size)} save={Fmt.Size(s.EstSaving)}  {s.Note}");
             var sw3 = System.Diagnostics.Stopwatch.StartNew();
             var allApps = AppInventory.LoadAll(r, lines.Add);
             lines.Add($"Apps: {allApps.Count} ({allApps.Count(a => a.IsStoreApp)} Store/Xbox) in {sw3.Elapsed.TotalSeconds:0.0}s. Top 15:");
@@ -167,6 +169,181 @@ static class Program
             File.WriteAllLines(args[3], log);
             return 0;
         }
+        if (args.Length >= 3 && args[0] == "--dup-test")
+        {
+            // Builds a throwaway tree in the given (empty) folder, finds its duplicates, and exercises the keep-one-copy checks.
+            var d = Path.GetFullPath(args[1]); var o = new List<string>();
+            string P(params string[] parts) => Path.Combine(new[] { d }.Concat(parts).ToArray());
+            foreach (var sub in new[] { "docs", "Downloads" }) Directory.CreateDirectory(P(sub));
+            var a = new byte[2 * 1024 * 1024]; new Random(1).NextBytes(a);
+            var other = new byte[a.Length]; new Random(2).NextBytes(other);
+            var tail = (byte[])a.Clone(); tail[^1] ^= 1;
+            File.WriteAllBytes(P("docs", "report.bin"), a);                 // the original
+            File.WriteAllBytes(P("Downloads", "report.bin"), a);            // identical copy
+            File.WriteAllBytes(P("Downloads", "report (1).bin"), a);        // identical copy, named like one
+            File.WriteAllBytes(P("docs", "same-size.bin"), other);          // same length, different contents
+            File.WriteAllBytes(P("docs", "last-byte-differs.bin"), tail);   // same first 64 KB, differs at the very end
+            File.WriteAllBytes(P("docs", "small.bin"), new byte[100_000]); File.WriteAllBytes(P("Downloads", "small.bin"), new byte[100_000]); // too small to check
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("cmd.exe", $"/c mklink /H \"{P("docs", "hardlink.bin")}\" \"{P("docs", "report.bin")}\"") { CreateNoWindow = true, UseShellExecute = false })!.WaitForExit();
+            File.SetLastWriteTimeUtc(P("docs", "report.bin"), new DateTime(2024, 1, 1, 0, 0, 0, DateTimeKind.Utc));
+            File.SetLastWriteTimeUtc(P("Downloads", "report.bin"), new DateTime(2023, 1, 1, 0, 0, 0, DateTimeKind.Utc));   // older, but in Downloads
+
+            var r = new Scanner().Scan(d, CancellationToken.None);
+            o.Add($"candidates (1 MB+): {r.DupCandidates.Count}");
+            var groups = DuplicateFinder.Find(r.DupCandidates, o.Add, CancellationToken.None);
+            o.Add($"groups: {groups.Count}");
+            foreach (var g in groups)
+            {
+                var keep = DuplicateFinder.PickKeeper(g, P("Downloads"));
+                foreach (var f in g.OrderBy(f => f.Path)) o.Add($"  {(f == keep ? "KEEP  " : "remove")} {f.Path[(d.Length + 1)..]}");
+            }
+            void T(string name, Action act) { try { act(); o.Add($"{name}: done"); } catch (Exception ex) { o.Add($"{name}: refused - {ex.Message}"); } }
+            // The times the app itself would pass: the ones the scan recorded, not ones read back afterwards.
+            DateTime W(string p) => r.DupCandidates.First(f => f.Path.Equals(p, StringComparison.OrdinalIgnoreCase)).LastWrite;
+            string keepP = P("docs", "report.bin"), dup1 = P("Downloads", "report (1).bin"), dup2 = P("Downloads", "report.bin");
+            DateTime kw = W(keepP), w1 = W(dup1), w2 = W(dup2);
+            T("recycle the copy itself as its own keeper (must refuse)", () => Actions.RecycleDuplicate(dup1, w1, dup1, w1));
+            T("recycle a duplicate, keeper intact", () => Actions.RecycleDuplicate(dup1, w1, keepP, kw));
+            o.Add($"  duplicate gone: {!File.Exists(dup1)}, keeper still there: {File.Exists(keepP)}");
+            File.SetLastWriteTimeUtc(keepP, DateTime.UtcNow);
+            T("recycle after the keeper changed (must refuse)", () => Actions.RecycleDuplicate(dup2, w2, keepP, kw));
+            File.Delete(keepP);
+            T("recycle after the keeper vanished (must refuse)", () => Actions.RecycleDuplicate(dup2, w2, keepP, kw));
+            o.Add($"  last copy still there: {File.Exists(dup2)}");
+            // Tidy up: take our own test file back out of the Recycle Bin.
+            foreach (var it in Actions.ListRecycleBin().Where(i => i.OriginalPath.StartsWith(d, StringComparison.OrdinalIgnoreCase))) Actions.DeleteRecycled(it);
+            File.WriteAllLines(args[2], o);
+            return 0;
+        }
+        if (args.Length >= 3 && args[0] == "--apply-test")
+        {
+            // Drives the real "Clean up selected…" button on two throwaway files, answering the confirmation box itself.
+            var d = Path.GetFullPath(args[1]); var o = new List<string>();
+            var plain = Path.Combine(d, "old-download.bin"); var keep = Path.Combine(d, "keep.bin"); var dup = Path.Combine(d, "dup.bin");
+            var bytes = new byte[2 * 1024 * 1024]; new Random(4).NextBytes(bytes);
+            foreach (var p in new[] { plain, keep, dup }) File.WriteAllBytes(p, bytes);
+            var scan = new Scanner().Scan(d, CancellationToken.None);
+            var kf = scan.DupCandidates.First(f => f.Name == "keep.bin"); var df = scan.DupCandidates.First(f => f.Name == "dup.bin");
+            var list = new List<Suggestion>
+            {
+                new() { Category = "Old downloads", Title = "old-download.bin", Path = plain, Size = bytes.Length, EstSaving = bytes.Length, Action = ActionKind.Recycle },
+                new() { Category = "Duplicate files", Title = "dup.bin", Path = dup, Size = bytes.Length, EstSaving = bytes.Length, Action = ActionKind.Recycle,
+                        KeepPath = keep, LastWrite = df.LastWrite, KeepLastWrite = kf.LastWrite, Note = "Identical to keep.bin" },
+                // Doesn't exist, so this one fails and must stay listed.
+                new() { Category = "Old downloads", Title = "missing.bin", Path = Path.Combine(d, "missing.bin"), Size = 1000, EstSaving = 1000, Action = ActionKind.Recycle },
+            };
+            var f = new MainForm { StartPosition = FormStartPosition.Manual, Location = new Point(-3000, 0) };
+            bool sawDialog = false, started = false; int idle = 0;
+            var poll = new System.Windows.Forms.Timer { Interval = 100 };
+            poll.Tick += (_, _) =>
+            {
+                // The confirmation box runs its own message loop, so this timer still ticks while it is open: press Yes.
+                if (DebugDialogs.PressYes()) { sawDialog = true; return; }
+                if (!started) { started = true; o.Add("button enabled before click: " + f.DebugApplyEnabled); f.DebugTickAllAndApply(); o.Add("button enabled after ticking: " + f.DebugApplyEnabled); return; }
+                if (f.Busy || ++idle < 20) return;
+                if (idle == 20)
+                {
+                    o.Add("confirmation box appeared: " + sawDialog);
+                    o.AddRange(f.DebugSuggRows().Select(r => "row: " + r));
+                    o.Add("status: " + f.StatusText.Split('\n')[0]);
+                    o.Add($"files still there: old-download {File.Exists(plain)}, dup {File.Exists(dup)}, keep {File.Exists(keep)}");
+                    using (var b1 = new Bitmap(f.Width, f.Height)) { f.DrawToBitmap(b1, new Rectangle(0, 0, f.Width, f.Height)); b1.Save(args[2] + ".sugg.png"); }
+                    f.DebugShowBin();
+                    return;
+                }
+                if (idle < 40) return;
+                poll.Stop();
+                var mine = f.DebugBinRows().Where(n => n is "old-download.bin" or "dup.bin").ToList();
+                o.Add($"Recycle Bin tab shows: {string.Join(", ", mine)} (of {f.DebugBinRows().Count()} rows)");
+                using (var b2 = new Bitmap(f.Width, f.Height)) { f.DrawToBitmap(b2, new Rectangle(0, 0, f.Width, f.Height)); b2.Save(args[2] + ".bin.png"); }
+                o.Add("--- log ---"); o.Add(f.DebugLog);
+                foreach (var it in Actions.ListRecycleBin().Where(i => i.OriginalPath.StartsWith(d, StringComparison.OrdinalIgnoreCase))) Actions.DeleteRecycled(it);
+                File.WriteAllLines(args[2], o);
+                f.Close();
+            };
+            f.Shown += (_, _) => { f.ShowResult(scan, list, 1); poll.Start(); };
+            Application.Run(f);
+            return 0;
+        }
+        if (args.Length >= 2 && args[0] == "--bin-dump")
+        {
+            // Read-only: what the Recycle Bin tab would list, plus what Windows itself reports.
+            var o = new List<string>();
+            var (size, count) = Actions.RecycleBinInfo();
+            o.Add($"Windows says: {count} item(s), {size} bytes");
+            var items = Actions.ListRecycleBin();
+            o.Add($"PC Sweep lists: {items.Count} item(s)");
+            foreach (var it in items) o.Add($"  {it.Deleted:yyyy-MM-dd HH:mm}  {it.Size,12}  {it.OriginalPath}");
+            File.WriteAllLines(args[1], o);
+            return 0;
+        }
+        if (args.Length >= 3 && args[0] == "--recycle-check")
+        {
+            // Recycles throwaway files the way the app does: from a background thread, not the main one.
+            var d = Path.GetFullPath(args[1]); var o = new List<string>();
+            var plain = Path.Combine(d, "plain.bin"); var keep = Path.Combine(d, "keep.bin"); var dup = Path.Combine(d, "dup.bin");
+            var bytes = new byte[2 * 1024 * 1024]; new Random(3).NextBytes(bytes);
+            foreach (var p in new[] { plain, keep, dup }) File.WriteAllBytes(p, bytes);
+            o.Add("thread apartment (main): " + Thread.CurrentThread.GetApartmentState());
+            string Run(Action a) => Task.Run(() => { try { o.Add("  thread apartment (worker): " + Thread.CurrentThread.GetApartmentState()); a(); return "done"; } catch (Exception ex) { return "EXC " + ex.GetType().Name + ": " + ex.Message; } }).Result;
+            o.Add("recycle plain file on worker: " + Run(() => Actions.Recycle(plain)) + $"  (still there: {File.Exists(plain)})");
+            var scan = new Scanner().Scan(d, CancellationToken.None);
+            var kf = scan.DupCandidates.First(f => f.Name == "keep.bin"); var df = scan.DupCandidates.First(f => f.Name == "dup.bin");
+            o.Add($"scan times: keep {kf.LastWrite:o} ({kf.LastWrite.Kind}), file {File.GetLastWriteTimeUtc(keep):o}");
+            o.Add("recycle duplicate on worker: " + Run(() => Actions.RecycleDuplicate(dup, df.LastWrite, keep, kf.LastWrite)) + $"  (still there: {File.Exists(dup)}, keeper there: {File.Exists(keep)})");
+            foreach (var it in Actions.ListRecycleBin().Where(i => i.OriginalPath.StartsWith(d, StringComparison.OrdinalIgnoreCase))) Actions.DeleteRecycled(it);
+            File.WriteAllLines(args[2], o);
+            return 0;
+        }
+        if (args.Length >= 2 && args[0] == "--startup-dump")
+        {
+            // Read-only: what the Startup tab would list.
+            var o = new List<string> { "admin: " + StartupApps.IsAdmin };
+            foreach (var s in StartupApps.List())
+                o.Add($"{(s.Enabled ? "ON " : "off")} {(s.Locked ? "LOCKED " : "")}{s.Name}  [{s.SourceText}]  {s.Command}");
+            File.WriteAllLines(args[1], o);
+            if (args.Length >= 3)
+            {
+                using var f = new MainForm { StartPosition = FormStartPosition.Manual, Location = new Point(-3000, 0) };
+                f.Show(); f.ShowResult(new Scanner().Scan(Path.GetDirectoryName(Path.GetFullPath(args[1]))!, CancellationToken.None), new List<Suggestion>(), 4);
+                for (int i = 0; i < 40; i++) { Application.DoEvents(); Thread.Sleep(50); }
+                using var bmp = new Bitmap(f.Width, f.Height);
+                f.DrawToBitmap(bmp, new Rectangle(0, 0, f.Width, f.Height));
+                bmp.Save(args[2]);
+            }
+            return 0;
+        }
+        if (args.Length >= 2 && args[0] == "--startup-test")
+        {
+            // Switches a throwaway startup entry (made and removed here) off and on again. No real entry is touched.
+            const string name = "PCSweepStartupTest", run = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Run",
+                         approved = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+            var o = new List<string>();
+            string Raw() { using var k = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(approved); return k?.GetValue(name) is byte[] b ? BitConverter.ToString(b) : "(no switch)"; }
+            StartupItem Find() => StartupApps.List().First(s => s.Command.Contains("pcsweep-startup-test"));
+            try
+            {
+                using (var k = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(run, true)!) k.SetValue(name, "\"C:\\Windows\\System32\\cmd.exe\" /c rem pcsweep-startup-test");
+                var it = Find(); o.Add($"listed: enabled={it.Enabled} name={it.Name} switch={Raw()}");
+                StartupApps.SetEnabled(it, false); o.Add($"after disable: enabled={Find().Enabled} switch={Raw()}");
+                StartupApps.SetEnabled(it, true); o.Add($"after enable: enabled={Find().Enabled} switch={Raw()}");
+            }
+            catch (Exception ex) { o.Add("EXC " + ex); }
+            finally
+            {
+                using (var k = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(run, true)) k?.DeleteValue(name, false);
+                using (var k = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(approved, true)) k?.DeleteValue(name, false);
+            }
+            o.Add("cleaned up: " + !StartupApps.List().Any(s => s.Command.Contains("pcsweep-startup-test")));
+            // Without admin rights, an all-users item must be refused with a clear message (asks for the state it already has).
+            if (!StartupApps.IsAdmin && StartupApps.List().FirstOrDefault(s => s.NeedsAdmin) is StartupItem all)
+            {
+                try { StartupApps.SetEnabled(all, all.Enabled); o.Add("all-users item: DID NOT REFUSE"); }
+                catch (Exception ex) { o.Add("all-users item refused: " + ex.Message); }
+            }
+            File.WriteAllLines(args[1], o);
+            return 0;
+        }
         if (args.Length >= 2 && args[0] == "--uninstall-dump")
         {
             var o = new List<string>();
@@ -186,3 +363,27 @@ static class Program
         return 0;
     }
 }
+
+#if DEBUG
+/// Test helper: finds a message box opened by this app's UI thread and presses its Yes button.
+static class DebugDialogs
+{
+    delegate bool EnumProc(IntPtr hwnd, IntPtr lParam);
+    [System.Runtime.InteropServices.DllImport("user32.dll")] static extern bool EnumThreadWindows(uint threadId, EnumProc proc, IntPtr lParam);
+    [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)] static extern int GetClassName(IntPtr hwnd, System.Text.StringBuilder name, int max);
+    [System.Runtime.InteropServices.DllImport("user32.dll")] static extern bool PostMessage(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam);
+    [System.Runtime.InteropServices.DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
+
+    public static bool PressYes()
+    {
+        bool found = false;
+        EnumThreadWindows(GetCurrentThreadId(), (h, _) =>
+        {
+            var sb = new System.Text.StringBuilder(64); GetClassName(h, sb, sb.Capacity);
+            if (sb.ToString() == "#32770") { PostMessage(h, 0x0111 /* WM_COMMAND */, (IntPtr)6 /* IDYES */, IntPtr.Zero); found = true; }
+            return true;
+        }, IntPtr.Zero);
+        return found;
+    }
+}
+#endif

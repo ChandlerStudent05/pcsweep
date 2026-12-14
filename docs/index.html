@@ -1,0 +1,94 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PC Sweep</title>
+<style>
+  :root { --ink: #1c2530; --muted: #5b6876; --line: #dde3ea; --accent: #1f6feb; --bg: #f6f8fa; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 17px/1.6 "Segoe UI", system-ui, sans-serif; color: var(--ink); background: var(--bg); }
+  header, main, footer { max-width: 920px; margin: 0 auto; padding: 0 24px; }
+  header { padding-top: 56px; padding-bottom: 32px; }
+  h1 { font-size: 44px; margin: 0 0 8px; letter-spacing: -0.5px; }
+  h2 { font-size: 26px; margin: 56px 0 8px; }
+  h3 { font-size: 18px; margin: 24px 0 4px; }
+  p { margin: 0 0 14px; }
+  .lead { font-size: 20px; color: var(--muted); max-width: 640px; }
+  .tag { display: inline-block; font-size: 13px; font-weight: 600; color: var(--accent); border: 1px solid var(--accent); border-radius: 999px; padding: 1px 10px; margin-left: 10px; vertical-align: middle; }
+  .buttons { margin-top: 24px; display: flex; gap: 12px; flex-wrap: wrap; }
+  .button { display: inline-block; padding: 10px 20px; border-radius: 8px; text-decoration: none; font-weight: 600; border: 1px solid var(--accent); color: var(--accent); background: #fff; }
+  .button.primary { background: var(--accent); color: #fff; }
+  .small { font-size: 14px; color: var(--muted); }
+  figure { margin: 20px 0 8px; }
+  figure img { width: 100%; height: auto; border: 1px solid var(--line); border-radius: 10px; box-shadow: 0 6px 24px rgba(20, 30, 45, .08); background: #fff; }
+  figcaption { font-size: 14px; color: var(--muted); margin-top: 8px; }
+  ol, ul { padding-left: 22px; margin: 0 0 14px; }
+  li { margin-bottom: 6px; }
+  code { font: 14px Consolas, monospace; background: #e9eef3; padding: 1px 5px; border-radius: 4px; }
+  footer { padding-top: 40px; padding-bottom: 56px; margin-top: 56px; border-top: 1px solid var(--line); }
+</style>
+</head>
+<body>
+
+<header>
+  <h1>PC Sweep</h1>
+  <p class="lead">A Windows app that shows what is filling your drive and suggests safe things to clean up.</p>
+  <div class="buttons">
+    <a class="button primary" href="https://github.com/chandler05/pcsweep/releases/latest">Download for Windows</a>
+    <a class="button" href="https://github.com/chandler05/pcsweep">View the code on GitHub</a>
+  </div>
+  <p class="small" style="margin-top:14px">PC Sweep is a desktop program, so it can't run inside a web page. This page shows the two newest features with screenshots; the download runs on Windows 10 or 11 with the .NET 10 Desktop Runtime.</p>
+</header>
+
+<main>
+
+  <h2>Startup apps <span class="tag">New</span></h2>
+  <p>A new <strong>Startup</strong> tab lists everything Windows starts when you sign in, and lets you switch items off and back on.</p>
+  <figure>
+    <img src="startup.png" alt="The Startup tab listing apps such as Discord, Steam and Spotify, each marked Enabled or Disabled, with where it starts from.">
+    <figcaption>Enabled items first, disabled ones greyed out. Items that start for every user need PC Sweep to be run as administrator.</figcaption>
+  </figure>
+  <h3>How it works</h3>
+  <ul>
+    <li>Windows keeps startup items in three kinds of place: the <code>Run</code> registry keys, the two Startup folders, and startup tasks that belong to Microsoft Store apps. PC Sweep reads all three.</li>
+    <li>Each item has a separate on/off switch stored elsewhere in the registry. Disabling writes that switch, exactly as Task Manager does. The startup entry itself is never deleted.</li>
+    <li>Because only the switch changes, every change can be undone, in PC Sweep or in Task Manager.</li>
+  </ul>
+
+  <h2>Duplicate files <span class="tag">New</span></h2>
+  <p>The <strong>Suggestions</strong> tab now finds identical files in your personal folders and offers to move the extra copies to the Recycle Bin.</p>
+  <figure>
+    <img src="duplicates.png" alt="The Suggestions tab showing a Duplicate files group with five extra copies, and a collapsed group for a folder holding eleven more.">
+    <figcaption>Demo folder. Each row is an extra copy; the Notes column names the copy that is kept. A folder holding many duplicates is folded into one heading.</figcaption>
+  </figure>
+  <h3>How it works</h3>
+  <ol>
+    <li><strong>Same size.</strong> The scan already knows every file's length, and files of different lengths can't be identical.</li>
+    <li><strong>Same first 64 KB.</strong> One short read per file rules out most look-alikes.</li>
+    <li><strong>Same SHA-256 fingerprint</strong> of the whole file. Only files that passed the first two steps are read in full.</li>
+  </ol>
+  <h3>Which copy is kept</h3>
+  <ul>
+    <li>A copy outside Downloads is kept over one in Downloads; between equals, the oldest is kept. Names like <code>photo (1).jpg</code> lose ties.</li>
+    <li>A duplicate is only recycled if the kept copy still exists and neither file has changed since the scan.</li>
+    <li>Apps, games, code projects and program files are left alone, because identical files there are intentional.</li>
+    <li>Cloud-synced folders such as OneDrive are included: recycling a copy there also removes that copy from the cloud.</li>
+  </ul>
+
+  <h2>What else it does</h2>
+  <ul>
+    <li><strong>Space:</strong> a wheel chart of the drive that you can click into, folder by folder.</li>
+    <li><strong>Suggestions:</strong> temporary files, caches, old downloads and folders worth compressing.</li>
+    <li><strong>Apps:</strong> installed programs by size, with uninstall.</li>
+    <li><strong>Recycle Bin:</strong> empty it, or delete individual items.</li>
+  </ul>
+
+</main>
+
+<footer>
+  <p class="small">Built in C# (Windows Forms) with help from Claude. Nothing is ticked for you: PC Sweep only removes what you select and confirm.</p>
+</footer>
+
+</body>
+</html>

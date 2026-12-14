@@ -32,6 +32,11 @@ public sealed class MainForm : Form
     readonly Button _emptySelected = new() { Text = "Empty selected items…", AutoSize = true, Enabled = false };
     readonly Label _binNote = new() { AutoSize = true, Padding = new Padding(8, 6, 0, 0), ForeColor = Sunburst.TextSecondary };
 
+    readonly ListView _startup = MakeList(true, ("App", 240), ("Status", 80), ("Starts from", 170), ("Notes", 210), ("What runs", 460));
+    readonly Button _disableStartup = new() { Text = "Disable selected", AutoSize = true, Enabled = false };
+    readonly Button _enableStartup = new() { Text = "Enable selected", AutoSize = true, Enabled = false };
+    readonly Label _startupNote = new() { AutoSize = true, Padding = new Padding(8, 6, 0, 0), ForeColor = Sunburst.TextSecondary };
+
     readonly TextBox _log = new() { Dock = DockStyle.Fill, Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical, Font = new Font("Consolas", 9f), BackColor = Color.White };
     readonly ContextMenuStrip _ctx = new();
     readonly System.Windows.Forms.Timer _timer = new() { Interval = 250 };
@@ -90,14 +95,21 @@ public sealed class MainForm : Form
         var rBinTab = new TabPage("Recycle Bin");
         rBinTab.Controls.Add(_bin); rBinTab.Controls.Add(rBar);
 
+        // --- Startup tab ---
+        var stBar = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = 40, Padding = new Padding(6) };
+        stBar.Controls.AddRange(new Control[] { _disableStartup, _enableStartup, _startupNote });
+        var startupTab = new TabPage("Startup");
+        startupTab.Controls.Add(_startup); startupTab.Controls.Add(stBar);
+
         var logTab = new TabPage("Log");
         logTab.Controls.Add(_log);
 
-        _tabs.TabPages.AddRange(new[] { spaceTab, suggTab, appsTab, rBinTab, logTab });
+        // (the debug modes in Program.cs refer to the first four tabs by position, so new tabs go after them)
+        _tabs.TabPages.AddRange(new[] { spaceTab, suggTab, appsTab, rBinTab, startupTab, logTab });
         Controls.Add(_tabs);
         Controls.Add(bar);
         // Lists on hidden tabs have no window yet, and WinForms throws when reading their checkboxes; create them now.
-        HandleCreated += (_, _) => { _ = _sugg.Handle; _ = _apps.Handle; _ = _legend.Handle; _ = _bin.Handle; };
+        HandleCreated += (_, _) => { _ = _sugg.Handle; _ = _apps.Handle; _ = _legend.Handle; _ = _bin.Handle; _ = _startup.Handle; };
         Load += (_, _) => { split.SplitterDistance = (int)(split.Width * 0.58); };
 
         // --- context menu ---
@@ -125,6 +137,12 @@ public sealed class MainForm : Form
             if (it?.Tag is Node n && n.IsReal) { _ctxNode = n; _ctx.Show(_legend, e.Location); }
         };
         _sugg.ItemChecked += (_, _) => UpdateSuggTotal();
+        // Right-click a suggestion to tick or untick everything under the same heading (handy for a big folded group).
+        var suggMenu = new ContextMenuStrip();
+        suggMenu.Items.Add("Tick all in this group", null, (_, _) => TickGroup(true));
+        suggMenu.Items.Add("Untick all in this group", null, (_, _) => TickGroup(false));
+        suggMenu.Opening += (_, e) => e.Cancel = _busy || _sugg.FocusedItem?.Group == null;
+        _sugg.ContextMenuStrip = suggMenu;
         _findSugg.Click += async (_, _) => await RunSuggestions();
         _apply.Click += async (_, _) => await ApplySuggestions();
         _apps.ItemChecked += (_, _) => _uninstall.Enabled = !_busy && Ticked(_apps).Any();
@@ -140,7 +158,14 @@ public sealed class MainForm : Form
         _emptySelected.Click += async (_, _) => await EmptySelectedBinItems();
         _bin.ItemChecked += (_, _) => UpdateBinButtons();
         // (the bin changes whenever anything is recycled, so re-read it each time its tab is opened)
-        _tabs.SelectedIndexChanged += async (_, _) => { if (_tabs.SelectedTab == rBinTab) await LoadBin(); };
+        _tabs.SelectedIndexChanged += async (_, _) =>
+        {
+            if (_tabs.SelectedTab == rBinTab) await LoadBin();
+            else if (_tabs.SelectedTab == startupTab) await LoadStartup();   // (Task Manager or an installer may have changed it)
+        };
+        _startup.ItemChecked += (_, _) => UpdateStartupButtons();
+        _disableStartup.Click += async (_, _) => await SetStartup(false);
+        _enableStartup.Click += async (_, _) => await SetStartup(true);
     }
 
     static ListView MakeList(bool checks, params (string, int)[] cols)
@@ -169,6 +194,7 @@ public sealed class MainForm : Form
         _apply.Enabled = !busy && Ticked(_sugg).Any();
         _uninstall.Enabled = !busy && Ticked(_apps).Any();
         UpdateBinButtons();
+        UpdateStartupButtons();
         foreach (ToolStripItem it in _ctx.Items) it.Enabled = !busy || it.Text == "Open in Explorer";
     }
 
@@ -200,6 +226,13 @@ public sealed class MainForm : Form
 #if DEBUG
     public bool Busy => _busy;
     public string StatusText => _status.Text + "\n---log---\n" + _log.Text;
+    public void DebugTickAllAndApply() { foreach (ListViewItem it in _sugg.Items) it.Checked = true; _tabs.SelectedIndex = 1; _apply.PerformClick(); }
+    public bool DebugApplyEnabled => _apply.Enabled;
+    public IEnumerable<string> DebugSuggRows() => _sugg.Items.Cast<ListViewItem>().Select(i => $"{i.Text} | action: {i.SubItems[3].Text} | ticked: {i.Checked} | group: {i.Group?.Header}")
+        .Append($"({_sugg.Items.Count} row(s) left, groups: {string.Join("; ", _sugg.Groups.Cast<ListViewGroup>().Select(g => g.Header))})");
+    public void DebugShowBin() => _tabs.SelectedIndex = 3;
+    public IEnumerable<string> DebugBinRows() => _bin.Items.Cast<ListViewItem>().Select(i => i.Text);
+    public string DebugLog => _log.Text;
     public void DebugClickScan(string folder, int tab) { _target.Items.Add(folder); _target.SelectedIndex = _target.Items.Count - 1; _tabs.SelectedIndex = tab; _scan.PerformClick(); }
 #endif
     /// Used by the --render-form diagnostic mode.
@@ -266,9 +299,20 @@ public sealed class MainForm : Form
     {
         _sugg.BeginUpdate();
         _sugg.Items.Clear(); _sugg.Groups.Clear();
-        foreach (var grp in list.GroupBy(s => s.Category).OrderBy(g => g.Key is "Compress" ? 3 : g.Key is "Large old files" ? 2 : g.Key is "Old downloads" ? 1 : 0).ThenByDescending(g => g.Sum(s => s.EstSaving)))
+        // One group per category, except that a folder holding lots of duplicates gets a group of its own, folded shut.
+        foreach (var grp in list.GroupBy(s => (s.Category, s.BulkFolder))
+                     .OrderBy(g => g.Key.Category is "Compress" ? 5 : g.Key.Category is "Large old files" ? 4 : g.Key.BulkFolder.Length > 0 ? 3 : g.Key.Category is "Duplicate files" ? 2 : g.Key.Category is "Old downloads" ? 1 : 0)
+                     .ThenByDescending(g => g.Sum(s => s.EstSaving)))
         {
-            var g = new ListViewGroup($"{grp.Key}  —  {Fmt.Size(grp.Sum(s => s.EstSaving))}");
+            bool bulk = grp.Key.BulkFolder.Length > 0;
+            var info = new GroupInfo(grp.Key.Category, grp.Key.BulkFolder)
+            {
+                Listed = grp.Count(),
+                Total = bulk ? grp.First().BulkCount : grp.Count(),
+                Bytes = bulk ? grp.First().BulkBytes : grp.Sum(s => s.EstSaving)
+            };
+            var g = new ListViewGroup(GroupHeader(info)) { Tag = info };
+            g.CollapsedState = bulk ? ListViewGroupCollapsedState.Collapsed : ListViewGroupCollapsedState.Expanded;
             _sugg.Groups.Add(g);
             foreach (var s in grp.OrderByDescending(s => s.EstSaving))
             {
@@ -283,6 +327,41 @@ public sealed class MainForm : Form
         _sugg.ShowItemToolTips = true;
         _sugg.EndUpdate();
         UpdateSuggTotal();
+    }
+
+    /// What a suggestion group's heading counts. Total and Bytes cover everything found, which for a folded folder can
+    /// be more than the rows listed; all three go down as rows are cleaned up.
+    sealed class GroupInfo(string category, string bulkFolder)
+    {
+        public string Category = category, BulkFolder = bulkFolder;
+        public int Listed, Total;
+        public long Bytes;
+    }
+
+    static string GroupHeader(GroupInfo i)
+    {
+        if (i.BulkFolder.Length == 0) return $"{i.Category}  —  {Fmt.Size(i.Bytes)}";
+        var folder = i.BulkFolder.Replace(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "~");
+        return $"Duplicate files in {folder}  —  {i.Total:N0} extra copies, {Fmt.Size(i.Bytes)}  " +
+               (i.Listed < i.Total ? $"(double-click to open; largest {i.Listed:N0} listed)" : "(double-click to open)");
+    }
+
+    /// Takes a cleaned-up suggestion off the list and updates its group's heading (an empty group disappears).
+    void RemoveSuggestionRow(ListViewItem it)
+    {
+        var g = it.Group; var s = (Suggestion)it.Tag!;
+        _sugg.Items.Remove(it);
+        if (g?.Tag is not GroupInfo info) return;
+        info.Listed--; info.Total--; info.Bytes -= s.EstSaving;
+        if (info.Listed <= 0) _sugg.Groups.Remove(g); else g.Header = GroupHeader(info);
+    }
+
+    void TickGroup(bool ticked)
+    {
+        if (_sugg.FocusedItem?.Group is not ListViewGroup g) return;
+        _sugg.BeginUpdate();
+        foreach (ListViewItem it in g.Items) it.Checked = ticked;
+        _sugg.EndUpdate();
     }
 
     void UpdateSuggTotal()
@@ -307,26 +386,40 @@ public sealed class MainForm : Form
 
         SetBusy(true);
         _cts = new CancellationTokenSource(); _cancel.Enabled = true; var ct = _cts.Token;
-        long freedTotal = 0;
+        long freedTotal = 0, recycledTotal = 0;   // (recycled files still use space until the Recycle Bin is emptied)
+        // A file kept as "the remaining copy" of a duplicate can also be ticked under Old downloads or Large old files.
+        // Removing it there as well would leave no copy at all, so it is skipped.
+        var keepers = new HashSet<string>(sel.Where(s => s.KeepPath.Length > 0).Select(s => s.KeepPath), StringComparer.OrdinalIgnoreCase);
         try
         {
             foreach (var (s, it) in sel.Zip(items))
             {
                 if (ct.IsCancellationRequested) { Log("Clean-up cancelled"); break; }
+                if (s.KeepPath.Length == 0 && keepers.Contains(s.Path))
+                {
+                    Log($"Kept {s.Path}: it is the remaining copy of a duplicate removed in this clean-up");
+                    it.SubItems[3].Text = "Kept (last copy of a duplicate)";
+                    continue;
+                }
                 _status.Text = $"{s.ActionText}: {Trim(s.Path, 80)}";
                 try
                 {
                     long freed = await Task.Run(() => Execute(s, ct));
                     freedTotal += freed;
-                    Log($"OK  {s.ActionText}: {s.Path}  ({Fmt.Size(freed)} freed)");
+                    if (s.Action == ActionKind.Recycle) recycledTotal += s.Size;
+                    Log(s.Action == ActionKind.Recycle ? $"OK  Moved to Recycle Bin: {s.Path}  ({Fmt.Size(s.Size)}; freed once the bin is emptied)"
+                                                        : $"OK  {s.ActionText}: {s.Path}  ({Fmt.Size(freed)} freed)");
                     if (s.Action == ActionKind.DeleteContents && freed == 0)
                         it.SubItems[3].Text = "Nothing removed (needs admin or in use)";
-                    else if (s.Action != ActionKind.DiskCleanup) { it.Checked = false; it.ForeColor = Color.Gray; it.SubItems[3].Text = s.Action == ActionKind.Recycle ? "In Recycle Bin" : "Done"; }
+                    else if (s.Action != ActionKind.DiskCleanup) RemoveSuggestionRow(it);   // done: the status line and Log say what happened
                 }
                 catch (OperationCanceledException) { Log($"Cancelled: {s.Path}"); it.SubItems[3].Text = "Cancelled"; }
                 catch (Exception ex) { Log($"ERR {s.ActionText}: {s.Path}: {ex.Message}"); it.SubItems[3].Text = "Failed — see Log"; }
             }
-            _status.Text = $"Done. About {Fmt.Size(freedTotal)} freed. Re-scan to refresh the wheel.";
+            var parts = new List<string>();
+            if (freedTotal > 0 || recycledTotal == 0) parts.Add($"About {Fmt.Size(freedTotal)} freed.");
+            if (recycledTotal > 0) parts.Add($"{Fmt.Size(recycledTotal)} moved to the Recycle Bin - empty it on the Recycle Bin tab to free that space.");
+            _status.Text = "Done. " + string.Join(" ", parts);
         }
         finally { _cancel.Enabled = false; SetBusy(false); UpdateSuggTotal(); }
     }
@@ -338,7 +431,9 @@ public sealed class MainForm : Form
             case ActionKind.DeleteContents:
                 return Actions.DeleteContents(s.Path, Log, s.MinAgeDays > 0 ? DateTime.UtcNow.AddDays(-s.MinAgeDays) : null);
             case ActionKind.Recycle:
-                Actions.Recycle(s.Path); return 0; // still in the bin
+                if (s.KeepPath.Length > 0) Actions.RecycleDuplicate(s.Path, s.LastWrite, s.KeepPath, s.KeepLastWrite);
+                else Actions.Recycle(s.Path);
+                return 0; // still in the bin
             case ActionKind.EmptyRecycleBin:
                 var before = Actions.RecycleBinInfo().size; Actions.EmptyRecycleBin(); return before - Actions.RecycleBinInfo().size;
             case ActionKind.DiskCleanup:
@@ -583,5 +678,58 @@ public sealed class MainForm : Form
             _status.Text = $"Deleted {sel.Count - failed} item(s), {Fmt.Size(freed)} freed" + (failed > 0 ? $"; {failed} couldn't be deleted - see Log." : ".");
         }
         finally { SetBusy(false); await LoadBin(); }
+    }
+
+    // ================= Startup apps =================
+    async Task LoadStartup()
+    {
+        _startupNote.Text = "Reading startup apps…";
+        List<StartupItem> list;
+        try { list = await Task.Run(StartupApps.List); }
+        catch (Exception ex) { Log("Couldn't read startup apps: " + ex.Message); list = new(); }
+        bool admin = StartupApps.IsAdmin;
+
+        _startup.BeginUpdate(); _startup.Items.Clear();
+        foreach (var s in list)
+        {
+            var it = new ListViewItem(s.Name) { Tag = s, ToolTipText = s.Command };
+            it.SubItems.Add(s.Enabled ? "Enabled" : "Disabled");
+            it.SubItems.Add(s.SourceText);
+            it.SubItems.Add(s.Locked ? "Set by policy - can't be changed" : s.NeedsAdmin && !admin ? "Needs Run as administrator to change" : "");
+            it.SubItems.Add(s.Command);
+            if (!s.Enabled) it.ForeColor = Color.Gray;
+            _startup.Items.Add(it);
+        }
+        _startup.ShowItemToolTips = true;
+        _startup.EndUpdate();
+        _startupNote.Text = $"{list.Count(s => s.Enabled)} of {list.Count} start at sign-in. Disabling only switches an item off, like Task Manager; nothing is removed.";
+        UpdateStartupButtons();
+    }
+
+    void UpdateStartupButtons()
+    {
+        var sel = Ticked(_startup).Select(i => (StartupItem)i.Tag!).ToList();
+        _disableStartup.Enabled = !_busy && sel.Any(s => s.Enabled);
+        _enableStartup.Enabled = !_busy && sel.Any(s => !s.Enabled);
+    }
+
+    async Task SetStartup(bool enable)
+    {
+        // Only the ticked items that aren't already in the wanted state.
+        var sel = Ticked(_startup).Select(i => (StartupItem)i.Tag!).Where(s => s.Enabled != enable).ToList();
+        if (sel.Count == 0) return;
+        string did = enable ? "Enabled" : "Disabled";
+        int failed = 0;
+        SetBusy(true);
+        try
+        {
+            foreach (var s in sel)
+            {
+                try { StartupApps.SetEnabled(s, enable); Log($"{did} startup item: {s.Name} [{s.SourceText}] {s.Command}"); }
+                catch (Exception ex) { failed++; Log($"ERR startup item {s.Name}: {ex.Message}"); }
+            }
+            _status.Text = $"{did} {sel.Count - failed} startup item(s)" + (failed > 0 ? $"; {failed} couldn't be changed - see Log." : ". Takes effect next time you sign in.");
+        }
+        finally { SetBusy(false); await LoadStartup(); }
     }
 }

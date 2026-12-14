@@ -43,10 +43,23 @@ public sealed class LargeFile
     public DateTime LastWrite;
 }
 
+/// A file remembered for the duplicate check. Holds its folder's node rather than a full path string,
+/// because a whole drive can have hundreds of thousands of these.
+public sealed class FileRef
+{
+    public Node Dir = null!;
+    public string Name = "";
+    public long Length;            // real length in bytes (not size on disk): identical files have identical lengths
+    public DateTime LastWrite;
+    public string Path => System.IO.Path.Combine(Dir.FullPath, Name);
+}
+
 public sealed class ScanResult
 {
     public Node Root = new();
     public List<LargeFile> LargeFiles = new();
+    /// Every file big enough to be worth checking for duplicates.
+    public List<FileRef> DupCandidates = new();
     public long DriveTotal, DriveFree;
     public bool IsDriveRoot;
     public long Errors;
@@ -59,9 +72,13 @@ public sealed class Scanner
     /// Files at least this big are remembered for "large file" suggestions.
     public long LargeFileThreshold = 200L * 1024 * 1024;
 
+    /// Files at least this big are remembered for the duplicate check.
+    public long DupFileThreshold = 1L * 1024 * 1024;
+
     public long FilesSeen, DirsSeen, BytesSeen, Errors;
     public volatile string CurrentPath = "";
     readonly ConcurrentBag<LargeFile> _large = new();
+    readonly ConcurrentBag<FileRef> _dups = new();
 
     const FileAttributes RecallOnDataAccess = (FileAttributes)0x00400000;
     const FileAttributes RecallOnOpen = (FileAttributes)0x00040000;
@@ -90,6 +107,7 @@ public sealed class Scanner
         public string Name;
         public bool IsDir;
         public long Size;
+        public long Length;        // 0 for files that must not be read (cloud-only placeholders, links)
         public bool Compressible;
         public DateTime LastWrite;
     }
@@ -102,6 +120,7 @@ public sealed class Scanner
         ScanDir(root, 0, ct);
         result.Root = root;
         result.LargeFiles = _large.OrderByDescending(f => f.Size).ToList();
+        result.DupCandidates = _dups.ToList();
         result.Errors = Errors;
 
         var drive = new DriveInfo(Path.GetPathRoot(rootPath)!);
@@ -140,16 +159,17 @@ public sealed class Scanner
                         return new Entry { Name = "", IsDir = true, Size = -1 };
                     return new Entry { Name = e.FileName.ToString(), IsDir = true };
                 }
-                long size = e.Length;
+                long size = e.Length, length = e.Length;
+                if ((attr & FileAttributes.ReparsePoint) != 0) length = 0; // a link to a file elsewhere, not a copy
                 if ((attr & (FileAttributes.Offline | RecallOnDataAccess | RecallOnOpen)) != 0)
-                    size = 0; // cloud-only placeholder: takes no local space
+                    size = length = 0; // cloud-only placeholder: takes no local space (and reading it would download it)
                 else if (size >= 256 * 1024 || (attr & (FileAttributes.Compressed | FileAttributes.SparseFile | FileAttributes.ReparsePoint)) != 0)
                     // WOF (compact /exe) compression sets no attribute, so ask for the real on-disk size of anything non-trivial.
                     size = OnDiskSize(e.ToFullPath(), size);
                 var name = e.FileName.ToString();
                 bool comp = (attr & (FileAttributes.Compressed | FileAttributes.ReparsePoint | FileAttributes.SparseFile)) == 0
                             && size == e.Length && !Incompressible.Contains(Path.GetExtension(name));
-                return new Entry { Name = name, IsDir = false, Size = size, Compressible = comp, LastWrite = e.LastWriteTimeUtc.UtcDateTime };
+                return new Entry { Name = name, IsDir = false, Size = size, Length = length, Compressible = comp, LastWrite = e.LastWriteTimeUtc.UtcDateTime };
             }, opts);
             foreach (var x in en) { if (x.Name.Length > 0) entries.Add(x); }
         }
@@ -175,6 +195,8 @@ public sealed class Scanner
             if (e.Compressible) dir.Compressible += e.Size;
             if (e.Size >= LargeFileThreshold)
                 _large.Add(new LargeFile { Path = Path.Combine(dir.FullPath, e.Name), Size = e.Size, LastWrite = e.LastWrite });
+            if (e.Length >= DupFileThreshold)
+                _dups.Add(new FileRef { Dir = dir, Name = e.Name, Length = e.Length, LastWrite = e.LastWrite });
             if (e.Size >= KeepFileThreshold)
                 children.Add(new Node { Name = e.Name, FullPath = Path.Combine(dir.FullPath, e.Name), Kind = NodeKind.File, Size = e.Size, FileCount = 1, Parent = dir, LastWrite = e.LastWrite });
             else { smallSize += e.Size; smallCount++; if (e.Compressible) smallComp += e.Size; if (e.LastWrite > smallNewest) smallNewest = e.LastWrite; }
@@ -204,7 +226,7 @@ public sealed class Scanner
     public static (long bytes, long files) QuickSize(string path, CancellationToken ct = default)
     {
         if (!Directory.Exists(path)) return (0, 0);
-        var s = new Scanner { KeepFileThreshold = long.MaxValue, LargeFileThreshold = long.MaxValue };
+        var s = new Scanner { KeepFileThreshold = long.MaxValue, LargeFileThreshold = long.MaxValue, DupFileThreshold = long.MaxValue };
         var r = s.Scan(path, ct);
         return (r.Root.Size, r.Root.FileCount);
     }
